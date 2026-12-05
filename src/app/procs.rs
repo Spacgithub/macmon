@@ -176,8 +176,7 @@ struct Raw {
   uid: u32,
   mem_bytes: u64,
   counters: Counters,
-  /// Observed GPU time since the preceding read, when every active client has a baseline.
-  gpu_delta_ns: Option<u64>,
+  gpu_delta: GpuDelta,
   /// Changes on exec; with the start time tells a reused pid apart. libproc cuts it to 15 bytes,
   /// so an exec between executables named alike keeps it, as it keeps the start time.
   comm: String,
@@ -361,7 +360,7 @@ fn read_libproc(pid: i32, flavor: c_int, (numer, denom): (u32, u32)) -> Option<R
       cpu_ns: ticks_to_ns(ru.ri_user_time + ru.ri_system_time, numer, denom),
       energy_nj: (flavor == RUSAGE_INFO_V6).then_some(ru.ri_energy_nj),
     },
-    gpu_delta_ns: None,
+    gpu_delta: GpuDelta::default(),
     fallback: if name.is_empty() { comm.clone() } else { name },
     comm,
     path: None,
@@ -428,7 +427,7 @@ fn parse_ps_line(line: &str) -> Option<Raw> {
     mem_bytes: rss_kib.saturating_mul(1024),
     // ps has no start time, a reused pid is told apart by its command.
     counters: Counters { start: 0, cpu_ns, energy_nj: None },
-    gpu_delta_ns: None,
+    gpu_delta: GpuDelta::default(),
     fallback: basename(&comm).unwrap_or(&comm).to_string(),
     comm,
     path: None,
@@ -628,6 +627,25 @@ struct GpuClient {
   time_ns: Option<u64>,
 }
 
+/// Measured time from readable clients, plus whether it covers every current client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GpuDelta {
+  ns: u64,
+  complete: bool,
+}
+
+impl GpuDelta {
+  const EMPTY: Self = Self { ns: 0, complete: true };
+
+  fn record(&mut self, gain: Option<u64>) {
+    if let Some(total) = gain.and_then(|ns| self.ns.checked_add(ns)) {
+      self.ns = total;
+    } else {
+      self.complete = false;
+    }
+  }
+}
+
 /// The registry identity and GPU time of each GPU user client. The clients are unregistered
 /// children of the `IOAccelerator` services, so they're only found by walking the service plane.
 fn read_gpu_clients() -> Option<Vec<GpuClient>> {
@@ -695,12 +713,13 @@ impl GpuTimes {
   }
 
   /// Sum the gains of each PID's current clients separately. A client disappearing cannot subtract
-  /// time from its remaining siblings. New or unreadable clients make that PID's interval unknown.
+  /// time from its remaining siblings. The individual Terminal table keeps the measured portion;
+  /// new or unreadable clients leave the complete rate unavailable.
   fn update(
     &mut self,
     clients: Option<Vec<GpuClient>>,
     owners: &HashMap<i32, (Identity, u32)>,
-  ) -> HashMap<i32, Option<u64>> {
+  ) -> HashMap<i32, GpuDelta> {
     let Some(clients) = clients else {
       self.reset_rates();
       return HashMap::new();
@@ -715,7 +734,7 @@ impl GpuTimes {
       }
     }
     let mut previous = mem::take(&mut self.previous);
-    let mut gains = HashMap::<i32, Option<u64>>::new();
+    let mut gains = HashMap::<i32, GpuDelta>::new();
     for (id, (pid, time_ns)) in seen {
       let old = previous.remove(&id);
       let owner = owners.get(&pid).map(|&(identity, uid)| (pid, identity, uid));
@@ -735,19 +754,20 @@ impl GpuTimes {
         self.previous.insert(id, (established, time_ns));
       } else {
         self.previous.insert(id, (established, None));
-        gains.insert(established.0, None);
-        gains.insert(pid, None);
+        gains.entry(established.0).or_insert(GpuDelta::EMPTY).record(None);
+        if pid > 0 {
+          gains.entry(pid).or_insert(GpuDelta::EMPTY).record(None);
+        }
         continue;
       }
       let gain = old
         .filter(|(old_owner, _)| owner == Some(*old_owner))
         .and_then(|(_, old_ns)| time_ns?.checked_sub(old_ns?));
-      let total = gains.entry(pid).or_insert(Some(0));
-      *total = total.zip(gain).and_then(|(sum, gain)| sum.checked_add(gain));
+      gains.entry(pid).or_insert(GpuDelta::EMPTY).record(gain);
     }
     for GpuClient { pid, id, .. } in clients {
       if id.is_none() && owners.contains_key(&pid) {
-        gains.insert(pid, None);
+        gains.entry(pid).or_insert(GpuDelta::EMPTY).record(None);
       }
     }
     gains
@@ -873,7 +893,7 @@ impl ProcSampler {
       rows.iter().filter_map(|row| Some((row.pid, (row.identity?, row.uid)))).collect();
     let gpu = self.gpu.update(gpu_clients, &gpu_owners);
     for raw in &mut rows {
-      raw.gpu_delta_ns = gpu.get(&raw.pid).copied().flatten();
+      raw.gpu_delta = gpu.get(&raw.pid).copied().unwrap_or_default();
     }
     self.update(rows, elapsed_ns)
   }
@@ -947,10 +967,12 @@ impl ProcSampler {
         elapsed_ns > 0 && raw.counters.cpu_ns >= prev.counters.cpu_ns
           && !matches!((prev.counters.energy_nj, raw.counters.energy_nj), (Some(a), Some(b)) if b < a)
       });
-      let gpu_pct = raw
-        .gpu_delta_ns
-        .filter(|_| ready && raw.identity.is_some())
-        .map(|ns| (ns as f64 / elapsed_ns as f64 * 100.0).min(100.0) as f32);
+      let gpu_ready = ready && raw.identity.is_some();
+      let gpu_pct = if gpu_ready {
+        (raw.gpu_delta.ns as f64 / elapsed_ns as f64 * 100.0).min(100.0) as f32
+      } else {
+        0.0
+      };
       let mut cpu_available = ready;
       let (name, path, mut cpu_history) = match prev {
         Some(prev) => (prev.name, prev.path, prev.cpu_history),
@@ -981,12 +1003,12 @@ impl ProcSampler {
         cpu_time_ns: raw.counters.cpu_ns,
         mem_bytes: raw.mem_bytes,
         power_w: usage.power_w,
-        gpu_pct: gpu_pct.unwrap_or(0.0),
+        gpu_pct,
         started: raw.started,
         meta: ProcMeta {
           instance: instance.clone(),
           app,
-          known: (raw.identity.is_some() && cpu_available, gpu_pct.is_some()),
+          known: (raw.identity.is_some() && cpu_available, gpu_ready && raw.gpu_delta.complete),
           identity: raw.identity,
         },
       });
@@ -1093,37 +1115,48 @@ mod tests {
     let mut owners = HashMap::from([(A, (id, 501))]);
     let client = |id, time_ns| GpuClient { pid: A, id: Some(id), time_ns };
     let tick = |gpu: &mut GpuTimes, clients, owners: &HashMap<_, _>| {
-      gpu.update(Some(clients), owners).remove(&A).unwrap()
+      let delta = gpu.update(Some(clients), owners).remove(&A).unwrap();
+      (delta.ns, delta.complete)
     };
-    assert_eq!(tick(&mut gpu, vec![client(1, Some(200)), client(2, Some(20))], &owners), None);
+    assert_eq!(
+      tick(&mut gpu, vec![client(1, Some(200)), client(2, Some(20))], &owners),
+      (0, false)
+    );
     // Client 1 closes, but client 2 is still busy. Exact duplicate observations don't double count.
     let busy = vec![client(2, Some(25)), client(2, Some(25))];
-    assert_eq!(tick(&mut gpu, busy, &owners), Some(5));
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(25))], &owners), Some(0));
+    assert_eq!(tick(&mut gpu, busy, &owners), (5, true));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(25))], &owners), (0, true));
     // A new client enters with accumulated time. Do not treat its old time as interval activity.
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(30)), client(3, Some(1000))], &owners), None);
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(35)), client(3, Some(1004))], &owners), Some(9));
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(12))], &owners), None);
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(13))], &owners), Some(1));
-    assert_eq!(tick(&mut gpu, vec![client(2, None)], &owners), None);
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(15))], &owners), None);
+    assert_eq!(
+      tick(&mut gpu, vec![client(2, Some(30)), client(3, Some(1000))], &owners),
+      (5, false)
+    );
+    assert_eq!(
+      tick(&mut gpu, vec![client(2, Some(35)), client(3, Some(1004))], &owners),
+      (9, true)
+    );
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(40)), client(3, None)], &owners), (5, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(12))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(13))], &owners), (1, true));
+    assert_eq!(tick(&mut gpu, vec![client(2, None)], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(15))], &owners), (0, false));
     assert!(gpu.update(None, &owners).is_empty());
     assert_eq!(gpu.previous[&2].1, None);
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(60))], &owners), None);
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(62))], &owners), Some(2));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(60))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(62))], &owners), (2, true));
     // A replacement process at the same PID cannot inherit a prior client's baseline.
     owners.insert(A, (Identity { unique: id.unique + 1, ..id }, 501));
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(70))], &owners), None);
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(75))], &owners), None);
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(70))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(75))], &owners), (0, false));
     gpu.reset_rates();
     assert!(gpu.update(None, &owners).is_empty());
     let hidden = GpuClient { pid: 0, id: Some(2), time_ns: None };
-    assert_eq!(tick(&mut gpu, vec![hidden, client(3, Some(75))], &owners), None);
-    assert_eq!(tick(&mut gpu, vec![client(2, Some(80))], &owners), None);
+    assert_eq!(tick(&mut gpu, vec![hidden, client(3, Some(75))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(80))], &owners), (0, false));
     assert!(gpu.update(Some(Vec::new()), &owners).is_empty());
     assert!(gpu.previous.is_empty());
-    assert_eq!(tick(&mut gpu, vec![client(3, Some(90))], &owners), None);
-    assert_eq!(tick(&mut gpu, vec![client(3, Some(91))], &owners), Some(1));
+    assert_eq!(tick(&mut gpu, vec![client(3, Some(90))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(3, Some(91))], &owners), (1, true));
   }
 
   #[test]
@@ -1223,7 +1256,7 @@ mod tests {
       uid: 0,
       mem_bytes: 1024,
       counters: Counters { start: 0, cpu_ns, energy_nj },
-      gpu_delta_ns: None,
+      gpu_delta: GpuDelta::default(),
       comm: comm.to_string(),
       path: None,
       fallback: comm.to_string(),
@@ -1347,26 +1380,27 @@ mod tests {
   #[test]
   fn dashboard_rates_require_identity_baselines_and_readable_gpu_counters() {
     let mut sampler = ProcSampler::new();
-    let raw = |cpu, gpu_delta_ns| Raw { gpu_delta_ns, ..row(A, cpu, None, "a") };
+    let raw =
+      |cpu, ns, complete| Raw { gpu_delta: GpuDelta { ns, complete }, ..row(A, cpu, None, "a") };
     let tick = |sampler: &mut ProcSampler, raw, elapsed| {
       let rows = sampler.update(vec![raw], elapsed);
       let old_gpu = rows[0].gpu_pct;
       (ProcSampler::dashboard_rows(rows).remove(0), old_gpu)
     };
-    let (first, _) = tick(&mut sampler, raw(0, Some(0)), 0);
+    let (first, _) = tick(&mut sampler, raw(0, 0, true), 0);
     assert_eq!((first.cpu_pct, first.gpu_pct), (None, None));
-    let (busy, _) = tick(&mut sampler, raw(2 * SEC, Some(SEC / 2)), SEC);
+    let (busy, _) = tick(&mut sampler, raw(2 * SEC, SEC / 2, true), SEC);
     assert_eq!((busy.cpu_pct, busy.gpu_pct), (Some(200.0), Some(50.0)));
-    let (idle, _) = tick(&mut sampler, raw(2 * SEC, Some(0)), SEC);
+    let (idle, _) = tick(&mut sampler, raw(2 * SEC, 0, true), SEC);
     assert_eq!((idle.cpu_pct, idle.gpu_pct), (Some(0.0), Some(0.0)));
-    let (unreadable, old_gpu) = tick(&mut sampler, raw(3 * SEC, None), SEC);
-    assert_eq!(old_gpu, 0.0, "the scalar fallback is retained");
+    let (unreadable, old_gpu) = tick(&mut sampler, raw(3 * SEC, SEC / 2, false), SEC);
+    assert_eq!(old_gpu, 50.0, "individual Terminal rows keep measured partial GPU activity");
     assert_eq!((unreadable.cpu_pct, unreadable.gpu_pct), (Some(100.0), None));
-    assert_eq!(tick(&mut sampler, raw(4 * SEC, Some(2 * SEC)), SEC).0.gpu_pct, Some(100.0));
-    assert_eq!(tick(&mut sampler, raw(5 * SEC, None), SEC).0.gpu_pct, None);
-    let (reset, _) = tick(&mut sampler, raw(0, Some(0)), SEC);
+    assert_eq!(tick(&mut sampler, raw(4 * SEC, 2 * SEC, true), SEC).0.gpu_pct, Some(100.0));
+    assert_eq!(tick(&mut sampler, raw(5 * SEC, 0, false), SEC).0.gpu_pct, None);
+    let (reset, _) = tick(&mut sampler, raw(0, 0, true), SEC);
     assert_eq!((reset.cpu_pct, reset.gpu_pct), (None, None));
-    let (exec, _) = tick(&mut sampler, Raw { comm: "other".into(), ..raw(SEC, Some(SEC)) }, SEC);
+    let (exec, _) = tick(&mut sampler, Raw { comm: "other".into(), ..raw(SEC, SEC, true) }, SEC);
     assert_eq!((exec.cpu_pct, exec.gpu_pct), (None, None));
     let json = serde_json::to_value(busy).unwrap();
     assert_eq!(json.as_object().unwrap().len(), 5);
@@ -1487,7 +1521,7 @@ mod tests {
     let input = |cpu, ps| Raw {
       path: Some(path.into()),
       ps,
-      gpu_delta_ns: Some(SEC),
+      gpu_delta: GpuDelta { ns: SEC, complete: true },
       ..row(A, cpu, Some(cpu), "Browser")
     };
     for ps in [false, true] {
