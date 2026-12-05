@@ -31,6 +31,7 @@ use core_foundation::base::{
   CFAllocatorRef, CFGetTypeID, CFRange, CFRelease, CFType, CFTypeRef, TCFType, kCFAllocatorDefault,
   kCFAllocatorNull,
 };
+use core_foundation::boolean::CFBoolean;
 use core_foundation::data::{CFDataGetBytes, CFDataGetLength, CFDataGetTypeID, CFDataRef};
 use core_foundation::dictionary::{
   CFDictionary, CFDictionaryCreate, CFDictionaryCreateMutableCopy, CFDictionaryGetCount,
@@ -626,11 +627,23 @@ pub(crate) fn uptime_secs() -> Option<u64> {
 /// Whether the Mac has an internal battery. Used once when selecting system power sources;
 /// battery telemetry itself is collected separately by the app's existing cached worker.
 pub(crate) fn has_battery() -> bool {
-  let entry = IOServiceIterator::new("AppleSmartBattery").ok().and_then(|mut items| items.next());
-  entry.is_some_and(|(entry, _)| {
+  let Ok(mut services) = IOServiceIterator::new("AppleSmartBattery") else { return false };
+  let key = CFString::new("BatteryInstalled");
+  services.any(|(entry, _)| {
+    let value = unsafe {
+      IORegistryEntryCreateCFProperty(entry, key.as_concrete_TypeRef(), kCFAllocatorDefault, 0)
+    };
     unsafe { IOObjectRelease(entry) };
-    true
+    battery_service_is_installed(
+      (!value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) }),
+    )
   })
+}
+
+// Desktops can publish an AppleSmartBattery service with BatteryInstalled = false. Missing or
+// unrecognized values keep the previous service-presence behavior for older systems.
+fn battery_service_is_installed(value: Option<CFType>) -> bool {
+  value.and_then(|value| value.downcast::<CFBoolean>()).is_none_or(bool::from)
 }
 
 // MARK: SockInfo
@@ -1844,6 +1857,14 @@ impl Drop for SMC {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn explicit_no_battery_overrides_service_presence() {
+    assert!(!battery_service_is_installed(Some(CFBoolean::false_value().as_CFType())));
+    assert!(battery_service_is_installed(Some(CFBoolean::true_value().as_CFType())));
+    assert!(battery_service_is_installed(None));
+    assert!(battery_service_is_installed(Some(CFNumber::from(0).as_CFType())));
+  }
 
   #[test]
   fn gpu_memory_needs_both_statistics() {

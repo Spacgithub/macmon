@@ -104,6 +104,7 @@ unsafe extern "C" {
   fn IOServiceMatching(name: *const c_char) -> CFDictionaryRef;
   fn IOServiceGetMatchingServices(main_port: u32, matching: CFDictionaryRef, existing: *mut u32) -> c_int;
   fn IORegistryEntryGetChildIterator(entry: u32, plane: *const c_char, iterator: *mut u32) -> c_int;
+  fn IORegistryEntryGetRegistryEntryID(entry: u32, id: *mut u64) -> c_int;
   fn IORegistryEntryCreateCFProperty(entry: u32, key: CFStringRef, allocator: CFAllocatorRef, options: u32) -> CFTypeRef;
   fn IOIteratorNext(iterator: u32) -> u32;
   fn IOIteratorIsValid(iterator: u32) -> c_int;
@@ -164,9 +165,6 @@ struct Counters {
   cpu_ns: u64,
   /// Lifetime energy, None when unavailable.
   energy_nj: Option<u64>,
-  /// GPU time of the process' GPU clients, None without clients.
-  gpu_ns: Option<u64>,
-  gpu_readable: bool,
 }
 
 /// Process state read from libproc or `ps`, before rates are computed.
@@ -178,6 +176,7 @@ struct Raw {
   uid: u32,
   mem_bytes: u64,
   counters: Counters,
+  gpu_delta: GpuDelta,
   /// Changes on exec; with the start time tells a reused pid apart. libproc cuts it to 15 bytes,
   /// so an exec between executables named alike keeps it, as it keeps the start time.
   comm: String,
@@ -207,24 +206,12 @@ fn finish_identity(raw: &mut Raw, before: Option<Identity>, after: Option<Identi
 struct Usage {
   cpu_pct: f32,
   power_w: Option<f32>,
-  gpu_pct: f32,
-}
-
-/// GPU share from GPU time snapshots `elapsed_ns` apart. Missing time on either side (no GPU
-/// clients, unreadable IORegistry) and time going backwards (a client closed) read as idle.
-fn gpu_pct(prev: Option<u64>, cur: Option<u64>, elapsed_ns: u64) -> f32 {
-  match (prev, cur) {
-    (Some(prev), Some(cur)) if cur > prev && elapsed_ns > 0 => {
-      ((cur - prev) as f64 / elapsed_ns as f64 * 100.0).min(100.0) as f32
-    }
-    _ => 0.0,
-  }
 }
 
 /// Rates between two snapshots taken `elapsed_ns` apart. A first sample, a reused pid (different
 /// start time) or a counter going backwards reads as idle instead of a spike.
 fn usage(prev: Option<&Counters>, cur: &Counters, elapsed_ns: u64) -> Usage {
-  let idle = Usage { cpu_pct: 0.0, power_w: cur.energy_nj.map(|_| 0.0), gpu_pct: 0.0 };
+  let idle = Usage { cpu_pct: 0.0, power_w: cur.energy_nj.map(|_| 0.0) };
   let Some(prev) = prev else { return idle };
   if elapsed_ns == 0 || prev.start != cur.start || cur.cpu_ns < prev.cpu_ns {
     return idle;
@@ -237,12 +224,10 @@ fn usage(prev: Option<&Counters>, cur: &Counters, elapsed_ns: u64) -> Usage {
     (_, None) => None,
   };
 
-  let gpu_pct = gpu_pct(prev.gpu_ns, cur.gpu_ns, elapsed_ns);
   let elapsed_ns = elapsed_ns as f64;
   Usage {
     cpu_pct: ((cur.cpu_ns - prev.cpu_ns) as f64 / elapsed_ns * 100.0) as f32,
     power_w: energy_nj.map(|nj| (nj as f64 / elapsed_ns) as f32), // nJ per ns = W
-    gpu_pct,
   }
 }
 
@@ -374,9 +359,8 @@ fn read_libproc(pid: i32, flavor: c_int, (numer, denom): (u32, u32)) -> Option<R
       start: ru.ri_proc_start_abstime,
       cpu_ns: ticks_to_ns(ru.ri_user_time + ru.ri_system_time, numer, denom),
       energy_nj: (flavor == RUSAGE_INFO_V6).then_some(ru.ri_energy_nj),
-      gpu_ns: None,
-      gpu_readable: false,
     },
+    gpu_delta: GpuDelta::default(),
     fallback: if name.is_empty() { comm.clone() } else { name },
     comm,
     path: None,
@@ -442,7 +426,8 @@ fn parse_ps_line(line: &str) -> Option<Raw> {
     uid,
     mem_bytes: rss_kib.saturating_mul(1024),
     // ps has no start time, a reused pid is told apart by its command.
-    counters: Counters { start: 0, cpu_ns, energy_nj: None, gpu_ns: None, gpu_readable: false },
+    counters: Counters { start: 0, cpu_ns, energy_nj: None },
+    gpu_delta: GpuDelta::default(),
     fallback: basename(&comm).unwrap_or(&comm).to_string(),
     comm,
     path: None,
@@ -567,6 +552,11 @@ impl IoObject {
     let value = unsafe { IORegistryEntryCreateCFProperty(self.0, key, kCFAllocatorDefault, 0) };
     (!value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
   }
+
+  fn id(&self) -> Option<u64> {
+    let mut id = 0;
+    (unsafe { IORegistryEntryGetRegistryEntryID(self.0, &mut id) } == 0 && id != 0).then_some(id)
+  }
 }
 
 /// IOKit iterator yielding owned objects.
@@ -616,9 +606,9 @@ fn parse_creator(creator: &str) -> Option<i32> {
 }
 
 /// Total `accumulatedGPUTime` (ns) of a client's `AppUsage`, an array with one dict per command
-/// queue. Invalid entries are skipped in the existing total and mark dashboard rates unavailable.
-fn app_usage_ns(usage: &CFType) -> (u64, bool) {
-  let Some(entries) = usage.downcast::<CFArray>() else { return (0, false) };
+/// queue. A malformed entry means the client's total is unavailable.
+fn app_usage_ns(usage: &CFType) -> Option<u64> {
+  let entries = usage.downcast::<CFArray>()?;
   let key = CFString::from_static_string("accumulatedGPUTime");
 
   let entry_ns = |entry: *const c_void| {
@@ -628,73 +618,160 @@ fn app_usage_ns(usage: &CFType) -> (u64, bool) {
     let value = (!value.is_null()).then(|| unsafe { CFType::wrap_under_get_rule(value) })?;
     u64::try_from(value.downcast_into::<CFNumber>()?.to_i64()?).ok()
   };
-  entries.iter().fold((0u64, true), |(total, readable), entry| {
-    let value = entry_ns(*entry);
-    (total.saturating_add(value.unwrap_or(0)), readable && value.is_some())
-  })
+  entries.iter().try_fold(0u64, |total, entry| total.checked_add(entry_ns(*entry)?))
 }
 
-/// `(pid, GPU time in ns, readable)` of every GPU user client. The clients are unregistered
+struct GpuClient {
+  pid: i32,
+  id: Option<u64>,
+  time_ns: Option<u64>,
+}
+
+/// Measured time from readable clients, plus whether it covers every current client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GpuDelta {
+  ns: u64,
+  complete: bool,
+}
+
+impl GpuDelta {
+  const EMPTY: Self = Self { ns: 0, complete: true };
+
+  fn record(&mut self, gain: Option<u64>) {
+    if let Some(total) = gain.and_then(|ns| self.ns.checked_add(ns)) {
+      self.ns = total;
+    } else {
+      self.complete = false;
+    }
+  }
+}
+
+/// The registry identity and GPU time of each GPU user client. The clients are unregistered
 /// children of the `IOAccelerator` services, so they're only found by walking the service plane.
-fn read_gpu_clients() -> Option<Vec<(i32, u64, bool)>> {
+fn read_gpu_clients() -> Option<Vec<GpuClient>> {
   let creator_key = CFString::from_static_string("IOUserClientCreator");
   let usage_key = CFString::from_static_string("AppUsage");
   let mut clients = Vec::new();
 
-  for gpu in matching_services(c"IOAccelerator")? {
+  let mut accelerators = matching_services(c"IOAccelerator")?;
+  for gpu in accelerators.by_ref() {
     // Clients come and go; a registry change mid-walk invalidates the iterator, so walk again.
     walk_until_consistent(&mut clients, 3, |clients| {
       let mut iter = children(&gpu)?;
       for client in iter.by_ref() {
+        let id = client.id();
         let creator = client.property(&creator_key).and_then(|v| v.downcast_into::<CFString>());
         let Some(pid) = creator.and_then(|creator| parse_creator(&creator.to_string())) else {
+          // A temporarily unreadable creator doesn't prove that a previously owned client closed.
+          clients.push(GpuClient { pid: 0, id, time_ns: None });
           continue;
         };
-        let (gpu_ns, readable) =
-          client.property(&usage_key).map_or((0, false), |usage| app_usage_ns(&usage));
-        clients.push((pid, gpu_ns, readable));
+        let time_ns = client.property(&usage_key).and_then(|usage| app_usage_ns(&usage));
+        clients.push(GpuClient { pid, id, time_ns });
       }
       Some(iter.is_valid())
     })?;
   }
 
-  Some(clients)
+  accelerators.is_valid().then_some(clients)
 }
 
 /// Runs `walk` (it adds items to `items` and returns whether the walk was consistent) up to
-/// `attempts` times, until a walk is consistent; the items of an inconsistent walk are dropped,
-/// except the last one's. `None` from `walk` stops it.
+/// `attempts` times. Incomplete walks cannot provide baselines for the next interval.
 fn walk_until_consistent<T>(
   items: &mut Vec<T>,
   attempts: usize,
   mut walk: impl FnMut(&mut Vec<T>) -> Option<bool>,
 ) -> Option<()> {
-  for attempt in 1..=attempts {
+  for _ in 0..attempts {
     let start = items.len();
-    if walk(items)? || attempt == attempts {
-      break;
+    let complete = walk(items);
+    if complete == Some(true) {
+      return Some(());
     }
     items.truncate(start);
+    complete?;
   }
-  Some(())
+  None
 }
 
-/// GPU time per pid; a process may own several clients.
-fn sum_gpu_times(clients: impl IntoIterator<Item = (i32, u64)>) -> HashMap<i32, u64> {
-  let mut times = HashMap::new();
-  for (pid, gpu_ns) in clients {
-    let total: &mut u64 = times.entry(pid).or_default();
-    *total = total.saturating_add(gpu_ns);
-  }
-  times
+/// Pairs registry clients with the PID, lifetime and UID that were verified around the read.
+type GpuOwner = (i32, Identity, u32);
+
+#[derive(Default)]
+struct GpuTimes {
+  /// The verified owner of each client and its reading in the immediately previous interval.
+  /// Keep the owner even if its counter is absent, so reused PIDs cannot adopt old clients.
+  previous: HashMap<u64, (GpuOwner, Option<u64>)>,
 }
 
-/// GPU time and pids with unreadable client counters; the times preserve existing TUI accounting.
-fn gpu_times() -> (HashMap<i32, u64>, HashSet<i32>) {
-  let clients = read_gpu_clients().unwrap_or_default();
-  let unreadable =
-    clients.iter().filter_map(|&(pid, _, readable)| (!readable).then_some(pid)).collect();
-  (sum_gpu_times(clients.into_iter().map(|(pid, ns, _)| (pid, ns))), unreadable)
+impl GpuTimes {
+  fn reset_rates(&mut self) {
+    for (_, time_ns) in self.previous.values_mut() {
+      *time_ns = None;
+    }
+  }
+
+  /// Sum the gains of each PID's current clients separately. A client disappearing cannot subtract
+  /// time from its remaining siblings. The individual Terminal table keeps the measured portion;
+  /// new or unreadable clients leave the complete rate unavailable.
+  fn update(
+    &mut self,
+    clients: Option<Vec<GpuClient>>,
+    owners: &HashMap<i32, (Identity, u32)>,
+  ) -> HashMap<i32, GpuDelta> {
+    let Some(clients) = clients else {
+      self.reset_rates();
+      return HashMap::new();
+    };
+    let mut seen = HashMap::new();
+    for &GpuClient { pid, id, time_ns } in &clients {
+      if let Some(id) = id
+        && seen.insert(id, (pid, time_ns)).is_some_and(|previous| previous != (pid, time_ns))
+      {
+        self.reset_rates();
+        return HashMap::new();
+      }
+    }
+    let mut previous = mem::take(&mut self.previous);
+    let mut gains = HashMap::<i32, GpuDelta>::new();
+    for (id, (pid, time_ns)) in seen {
+      let old = previous.remove(&id);
+      let owner = owners.get(&pid).map(|&(identity, uid)| (pid, identity, uid));
+      // XNU advances Identity.version on exec. It remains the same process lifetime, with a
+      // fresh baseline on the new image. A reused PID or changed UID cannot inherit the entry.
+      let established = match (old, owner) {
+        (Some(((old_pid, old_identity, old_uid), _)), Some((pid, identity, uid)))
+          if (old_pid, old_identity.unique, old_uid) != (pid, identity.unique, uid) =>
+        {
+          (old_pid, old_identity, old_uid)
+        }
+        (_, Some(owner)) => owner,
+        (Some((old_owner, _)), None) => old_owner,
+        (None, None) => continue,
+      };
+      if owner == Some(established) {
+        self.previous.insert(id, (established, time_ns));
+      } else {
+        self.previous.insert(id, (established, None));
+        gains.entry(established.0).or_insert(GpuDelta::EMPTY).record(None);
+        if pid > 0 {
+          gains.entry(pid).or_insert(GpuDelta::EMPTY).record(None);
+        }
+        continue;
+      }
+      let gain = old
+        .filter(|(old_owner, _)| owner == Some(*old_owner))
+        .and_then(|(_, old_ns)| time_ns?.checked_sub(old_ns?));
+      gains.entry(pid).or_insert(GpuDelta::EMPTY).record(gain);
+    }
+    for GpuClient { pid, id, .. } in clients {
+      if id.is_none() && owners.contains_key(&pid) {
+        gains.entry(pid).or_insert(GpuDelta::EMPTY).record(None);
+      }
+    }
+    gains
+  }
 }
 
 // MARK: Sampler
@@ -736,6 +813,7 @@ pub struct ProcSampler {
   known: HashMap<i32, Known>,
   users: HashMap<u32, String>,
   last: Option<Instant>,
+  gpu: GpuTimes,
   /// Time since the first sample, in ns.
   clock_ns: u64,
 }
@@ -761,6 +839,7 @@ impl ProcSampler {
       known: HashMap::new(),
       users: HashMap::new(),
       last: None,
+      gpu: GpuTimes::default(),
       clock_ns: 0,
     }
   }
@@ -769,6 +848,7 @@ impl ProcSampler {
   pub(crate) fn reset_rates(&mut self) {
     self.last = None;
     self.clock_ns = 0;
+    self.gpu.reset_rates();
     for known in self.known.values_mut() {
       known.cpu_history.clear();
     }
@@ -784,7 +864,7 @@ impl ProcSampler {
     // executable to the previous process's UID/counters. An unsupported ABI remains unowned.
     let identities: HashMap<_, _> =
       self.pids.iter().map(|&pid| (pid, proc_groups::identity(pid))).collect();
-    let (gpu, unreadable_gpu) = gpu_times();
+    let gpu_clients = read_gpu_clients();
     let mut rows = Vec::with_capacity(self.pids.len());
     let mut unreadable = Vec::new();
     for &pid in &self.pids {
@@ -800,9 +880,6 @@ impl ProcSampler {
       rows = merge(rows, run_ps(&ps_selection(&unreadable, unsafe { libc::getuid() }, name)));
     }
     rows.retain_mut(|raw| {
-      raw.counters.gpu_ns = gpu.get(&raw.pid).copied();
-      raw.counters.gpu_readable =
-        raw.counters.gpu_ns.is_some() && !unreadable_gpu.contains(&raw.pid);
       // every tick, not only for new pids: the start time and `comm` can stay the same across an
       // exec (about 1 ms for 800 processes)
       raw.path = exe_path(raw.pid);
@@ -812,6 +889,12 @@ impl ProcSampler {
       raw.coalition = candidate.then(|| proc_groups::coalition(raw.pid)).flatten();
       finish_identity(raw, before, proc_groups::identity(raw.pid))
     });
+    let gpu_owners =
+      rows.iter().filter_map(|row| Some((row.pid, (row.identity?, row.uid)))).collect();
+    let gpu = self.gpu.update(gpu_clients, &gpu_owners);
+    for raw in &mut rows {
+      raw.gpu_delta = gpu.get(&raw.pid).copied().unwrap_or_default();
+    }
     self.update(rows, elapsed_ns)
   }
 
@@ -884,15 +967,13 @@ impl ProcSampler {
         elapsed_ns > 0 && raw.counters.cpu_ns >= prev.counters.cpu_ns
           && !matches!((prev.counters.energy_nj, raw.counters.energy_nj), (Some(a), Some(b)) if b < a)
       });
-      let mut available = (
-        ready,
-        ready
-          && prev.as_ref().is_some_and(|prev| {
-            prev.counters.gpu_readable
-              && raw.counters.gpu_readable
-              && matches!((prev.counters.gpu_ns, raw.counters.gpu_ns), (Some(a), Some(b)) if b >= a)
-          }),
-      );
+      let gpu_ready = ready && raw.identity.is_some();
+      let gpu_pct = if gpu_ready {
+        (raw.gpu_delta.ns as f64 / elapsed_ns as f64 * 100.0).min(100.0) as f32
+      } else {
+        0.0
+      };
+      let mut cpu_available = ready;
       let (name, path, mut cpu_history) = match prev {
         Some(prev) => (prev.name, prev.path, prev.cpu_history),
         None => {
@@ -903,7 +984,7 @@ impl ProcSampler {
       if raw.ps {
         let cpu_ns = raw.counters.cpu_ns;
         let history = cpu_history.make_contiguous();
-        available.0 &= !matches!(history, [(0, _)])
+        cpu_available &= !matches!(history, [(0, _)])
           && history.first().is_some_and(|&(time, cpu)| self.clock_ns > time && cpu_ns >= cpu);
         usage.cpu_pct = averaged_cpu_pct(history, self.clock_ns, cpu_ns);
         cpu_history.push_back((self.clock_ns, cpu_ns));
@@ -922,12 +1003,12 @@ impl ProcSampler {
         cpu_time_ns: raw.counters.cpu_ns,
         mem_bytes: raw.mem_bytes,
         power_w: usage.power_w,
-        gpu_pct: usage.gpu_pct,
+        gpu_pct,
         started: raw.started,
         meta: ProcMeta {
           instance: instance.clone(),
           app,
-          known: if raw.identity.is_some() { available } else { (false, false) },
+          known: (raw.identity.is_some() && cpu_available, gpu_ready && raw.gpu_delta.complete),
           identity: raw.identity,
         },
       });
@@ -984,7 +1065,7 @@ mod tests {
   }
 
   fn counters(cpu_ns: u64, energy_nj: Option<u64>) -> Counters {
-    Counters { start: 42, cpu_ns, energy_nj, gpu_ns: None, gpu_readable: false }
+    Counters { start: 42, cpu_ns, energy_nj }
   }
 
   #[test]
@@ -1009,7 +1090,7 @@ mod tests {
   fn cpu_and_power_rates() {
     // one busy core is 100 %, as in Activity Monitor; nJ per ns is W
     let busy = usage(Some(&counters(5 * SEC, Some(SEC))), &counters(6 * SEC, Some(2 * SEC)), SEC);
-    assert_eq!(busy, Usage { cpu_pct: 100.0, power_w: Some(1.0), gpu_pct: 0.0 });
+    assert_eq!(busy, Usage { cpu_pct: 100.0, power_w: Some(1.0) });
     let two_cores = usage(Some(&counters(0, Some(0))), &counters(SEC, Some(SEC)), SEC / 2);
     assert_eq!((two_cores.cpu_pct, two_cores.power_w), (200.0, Some(2.0)));
     assert_eq!(usage(Some(&counters(0, None)), &counters(SEC, None), SEC).power_w, None);
@@ -1018,7 +1099,7 @@ mod tests {
 
     // a first sample, a reused pid (another start time), a counter going backwards or no time
     // passed: idle instead of a spike
-    let idle = Usage { cpu_pct: 0.0, power_w: Some(0.0), gpu_pct: 0.0 };
+    let idle = Usage { cpu_pct: 0.0, power_w: Some(0.0) };
     let cur = counters(100 * SEC, Some(100 * SEC));
     assert_eq!(usage(None, &cur, SEC), idle);
     assert_eq!(usage(Some(&counters(0, Some(0))), &Counters { start: 43, ..cur }, SEC), idle);
@@ -1028,23 +1109,78 @@ mod tests {
   }
 
   #[test]
-  fn gpu_rates() {
-    assert_eq!(gpu_pct(Some(0), Some(SEC / 2), SEC), 50.0);
-    assert_eq!(gpu_pct(Some(0), Some(3 * SEC), SEC), 100.0); // several queues busy at once
-    assert_eq!(gpu_pct(Some(SEC), Some(0), SEC), 0.0); // a client closed
-    assert_eq!(gpu_pct(None, Some(SEC), SEC), 0.0); // first GPU client: no baseline
-    assert_eq!(gpu_pct(Some(0), None, SEC), 0.0); // GPU clients gone
-    assert_eq!(gpu_pct(Some(0), Some(SEC), 0), 0.0);
+  fn gpu_time_follows_individual_clients_and_rewarms_after_missing_data() {
+    let mut gpu = GpuTimes::default();
+    let id = Identity { unique: A as u64, version: 1 };
+    let mut owners = HashMap::from([(A, (id, 501))]);
+    let client = |id, time_ns| GpuClient { pid: A, id: Some(id), time_ns };
+    let tick = |gpu: &mut GpuTimes, clients, owners: &HashMap<_, _>| {
+      let delta = gpu.update(Some(clients), owners).remove(&A).unwrap();
+      (delta.ns, delta.complete)
+    };
+    assert_eq!(
+      tick(&mut gpu, vec![client(1, Some(200)), client(2, Some(20))], &owners),
+      (0, false)
+    );
+    // Client 1 closes, but client 2 is still busy. Exact duplicate observations don't double count.
+    let busy = vec![client(2, Some(25)), client(2, Some(25))];
+    assert_eq!(tick(&mut gpu, busy, &owners), (5, true));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(25))], &owners), (0, true));
+    // A new client enters with accumulated time. Do not treat its old time as interval activity.
+    assert_eq!(
+      tick(&mut gpu, vec![client(2, Some(30)), client(3, Some(1000))], &owners),
+      (5, false)
+    );
+    assert_eq!(
+      tick(&mut gpu, vec![client(2, Some(35)), client(3, Some(1004))], &owners),
+      (9, true)
+    );
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(40)), client(3, None)], &owners), (5, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(12))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(13))], &owners), (1, true));
+    assert_eq!(tick(&mut gpu, vec![client(2, None)], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(15))], &owners), (0, false));
+    assert!(gpu.update(None, &owners).is_empty());
+    assert_eq!(gpu.previous[&2].1, None);
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(60))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(62))], &owners), (2, true));
+    // A replacement process at the same PID cannot inherit a prior client's baseline.
+    owners.insert(A, (Identity { unique: id.unique + 1, ..id }, 501));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(70))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(75))], &owners), (0, false));
+    gpu.reset_rates();
+    assert!(gpu.update(None, &owners).is_empty());
+    let hidden = GpuClient { pid: 0, id: Some(2), time_ns: None };
+    assert_eq!(tick(&mut gpu, vec![hidden, client(3, Some(75))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(2, Some(80))], &owners), (0, false));
+    assert!(gpu.update(Some(Vec::new()), &owners).is_empty());
+    assert!(gpu.previous.is_empty());
+    assert_eq!(tick(&mut gpu, vec![client(3, Some(90))], &owners), (0, false));
+    assert_eq!(tick(&mut gpu, vec![client(3, Some(91))], &owners), (1, true));
+  }
 
-    let gpu = |cpu_ns: u64, gpu_ns: Option<u64>| Counters { gpu_ns, ..counters(cpu_ns, None) };
-    let busy = usage(Some(&gpu(0, Some(0))), &gpu(SEC, Some(SEC / 4)), SEC);
-    assert_eq!((busy.cpu_pct, busy.gpu_pct), (100.0, 25.0));
-    // GPU time going backwards doesn't affect the CPU rate
-    let closed = usage(Some(&gpu(0, Some(SEC))), &gpu(SEC, Some(0)), SEC);
-    assert_eq!((closed.cpu_pct, closed.gpu_pct), (100.0, 0.0));
-    // a new process under the same pid: no spike from its GPU time
-    let reused = Counters { start: 43, ..gpu(SEC, Some(SEC)) };
-    assert_eq!(usage(Some(&gpu(0, Some(0))), &reused, SEC).gpu_pct, 0.0);
+  #[test]
+  fn gpu_walk_discards_partial_reads_and_keeps_retries_bounded() {
+    let mut seen = vec![1];
+    let mut tries = 0;
+    assert_eq!(
+      walk_until_consistent(&mut seen, 3, |seen| {
+        tries += 1;
+        seen.push(tries + 1);
+        Some(false)
+      }),
+      None
+    );
+    assert_eq!((tries, seen.as_slice()), (3, &[1][..]));
+    assert_eq!(
+      walk_until_consistent(&mut seen, 3, |seen| {
+        tries += 1;
+        seen.push(tries + 1);
+        Some(tries == 5)
+      }),
+      Some(())
+    );
+    assert_eq!((tries, seen.as_slice()), (5, &[1, 6][..]));
   }
 
   #[test]
@@ -1081,13 +1217,7 @@ mod tests {
     let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper (GPU)";
     let raw = parse_ps_line(&format!(" 2301   501 182976   1:02.50 {chrome}")).expect("valid");
     assert_eq!((raw.pid, raw.uid, raw.mem_bytes), (2301, 501, 182976 * 1024));
-    let times = Counters {
-      start: 0,
-      cpu_ns: 62_500_000_000,
-      energy_nj: None,
-      gpu_ns: None,
-      gpu_readable: false,
-    };
+    let times = Counters { start: 0, cpu_ns: 62_500_000_000, energy_nj: None };
     assert_eq!(raw.counters, times);
     assert_eq!((raw.comm.as_str(), raw.fallback.as_str()), (chrome, "Google Chrome Helper (GPU)"));
     assert!(raw.ps);
@@ -1125,7 +1255,8 @@ mod tests {
       coalition: None,
       uid: 0,
       mem_bytes: 1024,
-      counters: Counters { start: 0, cpu_ns, energy_nj, gpu_ns: None, gpu_readable: false },
+      counters: Counters { start: 0, cpu_ns, energy_nj },
+      gpu_delta: GpuDelta::default(),
       comm: comm.to_string(),
       path: None,
       fallback: comm.to_string(),
@@ -1249,31 +1380,27 @@ mod tests {
   #[test]
   fn dashboard_rates_require_identity_baselines_and_readable_gpu_counters() {
     let mut sampler = ProcSampler::new();
-    let raw = |cpu, gpu, readable| Raw {
-      counters: Counters { gpu_ns: gpu, gpu_readable: readable, ..row(A, cpu, None, "a").counters },
-      ..row(A, cpu, None, "a")
-    };
+    let raw =
+      |cpu, ns, complete| Raw { gpu_delta: GpuDelta { ns, complete }, ..row(A, cpu, None, "a") };
     let tick = |sampler: &mut ProcSampler, raw, elapsed| {
       let rows = sampler.update(vec![raw], elapsed);
       let old_gpu = rows[0].gpu_pct;
       (ProcSampler::dashboard_rows(rows).remove(0), old_gpu)
     };
-    let (first, _) = tick(&mut sampler, raw(0, Some(0), true), 0);
+    let (first, _) = tick(&mut sampler, raw(0, 0, true), 0);
     assert_eq!((first.cpu_pct, first.gpu_pct), (None, None));
-    let (busy, _) = tick(&mut sampler, raw(2 * SEC, Some(SEC / 2), true), SEC);
+    let (busy, _) = tick(&mut sampler, raw(2 * SEC, SEC / 2, true), SEC);
     assert_eq!((busy.cpu_pct, busy.gpu_pct), (Some(200.0), Some(50.0)));
-    let (idle, _) = tick(&mut sampler, raw(2 * SEC, Some(SEC / 2), true), SEC);
+    let (idle, _) = tick(&mut sampler, raw(2 * SEC, 0, true), SEC);
     assert_eq!((idle.cpu_pct, idle.gpu_pct), (Some(0.0), Some(0.0)));
-    let (unreadable, old_gpu) = tick(&mut sampler, raw(3 * SEC, Some(SEC), false), SEC);
-    assert_eq!(old_gpu, 50.0, "the existing TUI rate remains unchanged");
+    let (unreadable, old_gpu) = tick(&mut sampler, raw(3 * SEC, SEC / 2, false), SEC);
+    assert_eq!(old_gpu, 50.0, "individual Terminal rows keep measured partial GPU activity");
     assert_eq!((unreadable.cpu_pct, unreadable.gpu_pct), (Some(100.0), None));
-    assert_eq!(tick(&mut sampler, raw(4 * SEC, Some(2 * SEC), true), SEC).0.gpu_pct, None);
-    assert_eq!(tick(&mut sampler, raw(5 * SEC, Some(SEC), true), SEC).0.gpu_pct, None);
-    assert_eq!(tick(&mut sampler, raw(6 * SEC, None, false), SEC).0.gpu_pct, None);
-    let (reset, _) = tick(&mut sampler, raw(0, Some(0), true), SEC);
+    assert_eq!(tick(&mut sampler, raw(4 * SEC, 2 * SEC, true), SEC).0.gpu_pct, Some(100.0));
+    assert_eq!(tick(&mut sampler, raw(5 * SEC, 0, false), SEC).0.gpu_pct, None);
+    let (reset, _) = tick(&mut sampler, raw(0, 0, true), SEC);
     assert_eq!((reset.cpu_pct, reset.gpu_pct), (None, None));
-    let (exec, _) =
-      tick(&mut sampler, Raw { comm: "other".into(), ..raw(SEC, Some(SEC), true) }, SEC);
+    let (exec, _) = tick(&mut sampler, Raw { comm: "other".into(), ..raw(SEC, SEC, true) }, SEC);
     assert_eq!((exec.cpu_pct, exec.gpu_pct), (None, None));
     let json = serde_json::to_value(busy).unwrap();
     assert_eq!(json.as_object().unwrap().len(), 5);
@@ -1394,11 +1521,7 @@ mod tests {
     let input = |cpu, ps| Raw {
       path: Some(path.into()),
       ps,
-      counters: Counters {
-        gpu_ns: Some(cpu),
-        gpu_readable: true,
-        ..row(A, cpu, Some(cpu), "Browser").counters
-      },
+      gpu_delta: GpuDelta { ns: SEC, complete: true },
       ..row(A, cpu, Some(cpu), "Browser")
     };
     for ps in [false, true] {
@@ -1509,13 +1632,13 @@ mod tests {
   }
 
   #[test]
-  fn missing_or_malformed_gpu_usage_preserves_idle_but_marks_it_unreadable() {
+  fn gpu_usage_distinguishes_unreadable_counters_from_an_empty_queue() {
     let wrong = CFString::from_static_string("not an AppUsage array").as_CFType();
-    assert_eq!(app_usage_ns(&wrong), (0, false));
+    assert_eq!(app_usage_ns(&wrong), None);
     let entries = CFArray::from_CFTypes(&[wrong]);
-    assert_eq!(app_usage_ns(&entries.as_CFType()), (0, false));
+    assert_eq!(app_usage_ns(&entries.as_CFType()), None);
     let empty: CFArray<CFType> = CFArray::from_CFTypes(&[]);
-    assert_eq!(app_usage_ns(&empty.as_CFType()), (0, true));
+    assert_eq!(app_usage_ns(&empty.as_CFType()), Some(0));
   }
 
   #[test]

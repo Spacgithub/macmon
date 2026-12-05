@@ -88,6 +88,29 @@ mod ui_preview {
     with_procs(app, procs)
   }
 
+  /// Export the existing synthetic preview in the format used by scripts/social-card.py.
+  #[test]
+  #[ignore = "writes a synthetic preview only when explicitly requested"]
+  fn dump_card_screen() {
+    let output = std::env::var("CARD_OUT").expect("set CARD_OUT");
+    let (w, h) = (92, 27);
+    let buffer = render_buffer(&mut demo(), w, h);
+    let cells: Vec<_> = buffer
+      .content
+      .iter()
+      .map(|cell| {
+        serde_json::json!([
+          cell.symbol(),
+          format!("{:?}", cell.fg),
+          format!("{:?}", cell.bg),
+          cell.modifier.bits()
+        ])
+      })
+      .collect();
+    std::fs::write(output, serde_json::json!({ "w": w, "h": h, "cells": cells }).to_string())
+      .unwrap();
+  }
+
   #[test]
   #[ignore = "opt-in PTY fixture with synthetic 3000 RPM; no hardware sampling"]
   fn live_fan_fixture() {

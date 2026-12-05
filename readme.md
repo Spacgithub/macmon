@@ -492,6 +492,7 @@ To start `macmon serve` automatically on login and keep it running:
 macmon serve --install                   # install and start (default port 9090)
 macmon serve --port 8080 --install       # with custom port
 macmon serve --host 127.0.0.1 --install  # listen on localhost only
+macmon serve -i 5000 --install           # start with a 5-second sampling interval
 macmon serve --uninstall                 # stop and remove
 ```
 
@@ -710,7 +711,10 @@ Prometheus and saved preferences retain their formats.
 
 ### Output format
 
-The `pipe` command and the HTTP `/json` endpoint return the same metrics. In a macOS VM (`"vm": true` in the `soc` object of `pipe --soc-info` and `/json`) power and frequencies read 0, temperatures `null` and fans are empty:
+The `pipe` command and the HTTP `/json` endpoint return the same metrics. Both round
+floating-point values to six decimal places. Integer counters retain their precision.
+In a macOS VM (`"vm": true` in the `soc` object of `pipe --soc-info` and `/json`) power and
+frequencies read 0, temperatures `null` and fans are empty:
 
 <details>
 <summary>JSON example</summary>
@@ -747,7 +751,7 @@ The `pipe` command and the HTTP `/json` endpoint return the same metrics. In a m
     {
       "label": "E",
       "freq_mhz": 1100, // Tier frequency
-      "scaled_ratio": 0.082656614, // Frequency-scaled ratio (0–1)
+      "scaled_ratio": 0.082657, // Frequency-scaled ratio (0–1)
       "active_ratio": 0.18, // Active residency (not frequency-scaled, 0–1)
       "cores": [
         { "die_id": 0, "core_id": 0, "freq_mhz": 1600, "scaled_ratio": 0.14, "active_ratio": 0.24 },
@@ -757,7 +761,7 @@ The `pipe` command and the HTTP `/json` endpoint return the same metrics. In a m
     {
       "label": "P",
       "freq_mhz": 1800,
-      "scaled_ratio": 0.015181795,
+      "scaled_ratio": 0.015182,
       "active_ratio": 0.04,
       "cores": [
         { "die_id": 0, "core_id": 0, "freq_mhz": 2100, "scaled_ratio": 0.05, "active_ratio": 0.08 },
@@ -767,23 +771,23 @@ The `pipe` command and the HTTP `/json` endpoint return the same metrics. In a m
   ],
   // Deprecated, use cpu_tiers: ecpu_* is the lowest tier, pcpu_* the highest
   "ecpu_freq_mhz": 1100,
-  "ecpu_scaled_ratio": 0.082656614,
+  "ecpu_scaled_ratio": 0.082657,
   "ecpu_active_ratio": 0.18,
   "pcpu_freq_mhz": 1800,
-  "pcpu_scaled_ratio": 0.015181795,
+  "pcpu_scaled_ratio": 0.015182,
   "pcpu_active_ratio": 0.04,
   "ecpu_cores": [/* cores of the first tier */],
   "pcpu_cores": [/* cores of the last tier */],
   "gpu_freq_mhz": 461, // GPU frequency
-  "gpu_scaled_ratio": 0.021497859, // Frequency-scaled ratio (0–1)
+  "gpu_scaled_ratio": 0.021498, // Frequency-scaled ratio (0–1)
   "gpu_active_ratio": 0.09, // GPU active residency ratio (not frequency-scaled, 0–1)
-  "cpu_power": 0.20486385, // Watts
-  "gpu_power": 0.017451683, // Watts
+  "cpu_power": 0.204864, // Watts
+  "gpu_power": 0.017452, // Watts
   "ane_power": 0.0, // Watts
-  "all_power": 0.22231553, // Watts
+  "all_power": 0.222316, // CPU + GPU + ANE subtotal, Watts
   "sys_power": 5.876533, // Watts
-  "ram_power": 0.11635789, // Watts
-  "gpu_ram_power": 0.0009615385, // GPU SRAM power, Watts
+  "ram_power": 0.116358, // Watts
+  "gpu_ram_power": 0.000962, // GPU SRAM power, Watts
 }
 ```
 
