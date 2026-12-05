@@ -24,9 +24,9 @@ POWER does today.
       goes back to the processes.
       Plan: [docs/plans/completed/20261011-process-info.md](plans/completed/20261011-process-info.md).
 - [ ] **4. A C library for other UIs.** Ship macmon as a dylib with a C header, so Swift, Python
-      or C apps sample metrics without parsing `macmon pipe`. Builds on #59 and
-      [homm/macmon-bindings](https://github.com/homm/macmon-bindings) (Python and Swift today,
-      published from a fork). Decision point before the plan: a C API of plain structs, as in
+      or C apps sample metrics without parsing `macmon pipe`. Earlier upstream proposals #59 and
+      #96 were closed without merge. See also [homm/macmon-bindings](https://github.com/homm/macmon-bindings)
+      (Python and Swift today, published from a fork). Decision point before the plan: a C API of plain structs, as in
       #59, or a small one that returns the `pipe` JSON (sampler new / next / free, SoC info,
       last error), which keeps the ABI stable while metrics change. Release packaging: the dylib,
       the header and an `XCFramework`; bindings stay outside this repository.

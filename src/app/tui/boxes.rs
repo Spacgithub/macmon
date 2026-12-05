@@ -27,6 +27,9 @@ const GIB: f64 = (1u64 << 30) as f64;
 const SEPARATOR: &str = " | ";
 /// Fewest cells worth a text on the left of a bottom border; with less room it is left out.
 const BORDER_TEXT_MIN: u16 = 8;
+/// Minimum full graph height in mW. Idle readings must not fill a power tile.
+const COMPONENT_POWER_FLOOR_MW: u64 = 2_000;
+const TOTAL_POWER_FLOOR_MW: u64 = 5_000;
 
 /// Temperature position on the load gradient: 30 °C is cool, 100 °C is hot.
 fn temp_ratio(celsius: f32) -> f64 {
@@ -318,9 +321,8 @@ enum Scale {
   /// A load (CPU cluster, GPU, RAM): the graph is scaled to `max` and colored by load, and `v`
   /// switches it to a gauge of the current `load` (`0.0..=1.0`).
   Load { max: u64, load: f64 },
-  /// Power: the graph is scaled to its largest visible sample, in the low load color, as in the
-  /// original; no gauge.
-  Power,
+  /// Power: scale to the visible peak or a minimum full height in mW. No gauge.
+  Power { floor: u64 },
 }
 
 /// Titles and graph of one metric box.
@@ -603,7 +605,7 @@ impl App {
           f.render_widget(Gauge::new(load), inner)
         }
         Scale::Load { max, .. } => f.render_widget(graph.accent(accent).max(max), graph_area),
-        Scale::Power => f.render_widget(graph, graph_area),
+        Scale::Power { floor } => f.render_widget(graph.floor(floor), graph_area),
       }
       if kind == Metric::Ram
         && let Some(rates) =
@@ -785,8 +787,8 @@ impl App {
 
   /// `CPU 4.50W (3.10, 8.20)` (current, average, maximum; original format), or `CPU 4.50W` when
   /// that doesn't fit, with the temperature (`45°C`) on the right when the sensor exists, over the
-  /// power history, scaled to its largest visible sample. Narrow boxes reduce precision before
-  /// dropping the value, so the number and its unit are never cut. Always a graph.
+  /// power history, scaled to its largest visible sample above the floor. Narrow boxes reduce
+  /// precision before dropping the value, so the number and its unit are never cut. Always a graph.
   fn power_box<'a>(
     &self,
     label: &'static str,
@@ -845,18 +847,23 @@ impl App {
       titles.push(Titles::default());
     }
 
-    MetricBox { titles, data: &store.items, scale: Scale::Power }
+    MetricBox {
+      titles,
+      data: &store.items,
+      scale: Scale::Power { floor: COMPONENT_POWER_FLOOR_MW },
+    }
   }
 
   /// `Total 12.00W (12.00, 12.00)`, the whole system, or `Power 6.60W (6.60, 6.60)`, CPU + GPU +
   /// ANE, without the system power sensor. The fans go on its bottom border (`render_metrics_box`).
   fn total_power_box(&self, width: u16) -> MetricBox<'_> {
     // the newest sample, not the smoothed `top_value`, so the box switches as soon as it reads 0
-    if self.sys_power.items.first().is_some_and(|&mw| mw > 0) {
+    let metric = if self.sys_power.items.first().is_some_and(|&mw| mw > 0) {
       self.power_box("Total", &self.sys_power, None, width)
     } else {
       self.power_box("Power", &self.all_power, None, width)
-    }
+    };
+    MetricBox { scale: Scale::Power { floor: TOTAL_POWER_FLOOR_MW }, ..metric }
   }
 
   /// Wide console ledger: the existing total-power policy and real temperature readings.

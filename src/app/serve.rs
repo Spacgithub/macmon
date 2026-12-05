@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,9 +12,12 @@ use std::time::{Duration, Instant};
 use macmon::{DiskMetric, MemoryActivity, Metrics, SocInfo, TemperatureReading, ThermalState};
 
 use crate::config::{TUI_MAX_MS, TUI_MIN_MS};
-use crate::metrics_to_json_value;
 #[cfg(test)]
 use crate::procs::ProcessSnapshot;
+use crate::{SERVE_INTERVAL_ENV, metrics_to_json_value, rounded_metrics_to_json_value};
+
+const MAX_CONNECTIONS: usize = 32;
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type SharedMetrics = Arc<RwLock<Option<Arc<Sample>>>>;
 pub type SharedCadence = Arc<RwLock<Cadence>>;
@@ -375,26 +379,27 @@ fn to_prometheus(m: &Metrics, soc: &SocInfo) -> String {
   out
 }
 
-fn json_value(m: &Metrics, soc: &SocInfo, timestamp: &str) -> serde_json::Value {
-  let mut doc = metrics_to_json_value(m).unwrap_or_default();
+fn json_value(mut doc: serde_json::Value, soc: &SocInfo, timestamp: &str) -> serde_json::Value {
   doc["soc"] = serde_json::to_value(soc).unwrap_or_default();
   doc["timestamp"] = timestamp.into();
   doc
 }
 
 fn to_json(m: &Metrics, soc: &SocInfo) -> String {
-  json_value(m, soc, &chrono::Utc::now().to_rfc3339()).to_string()
+  let metrics = rounded_metrics_to_json_value(m).unwrap_or_default();
+  json_value(metrics, soc, &chrono::Utc::now().to_rfc3339()).to_string()
 }
 
 fn to_sample(sample: &Sample, soc: &SocInfo, local: bool, cadence: &Cadence) -> String {
   let processes = sample.processes.as_ref().filter(|_| local);
+  let metrics = metrics_to_json_value(&sample.metrics).unwrap_or_default();
   serde_json::json!({
     "sequence": sample.sequence,
     "sampled_at": sample.sampled_at,
     "age_ms": sample.sampled.elapsed().as_millis().min(u64::MAX as u128) as u64,
     "interval_ms": sample.interval_ms,
     "cadence": cadence.value(),
-    "metrics": json_value(&sample.metrics, soc, &sample.sampled_at),
+    "metrics": json_value(metrics, soc, &sample.sampled_at),
     "temperatures": sample.details.temperatures,
     "memory_activity": sample.details.memory_activity,
     "thermal_state": sample.details.thermal_state.filter(|_| !soc.vm),
@@ -420,7 +425,7 @@ struct Request {
 }
 
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
-  let deadline = Instant::now() + Duration::from_secs(2);
+  let deadline = Instant::now() + HTTP_IO_TIMEOUT;
   let mut header = Vec::new();
   let mut buf = [0; 1024];
   while header.len() < 8192 {
@@ -524,7 +529,22 @@ fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body:
     "HTTP/1.1 {status} {status_text}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
     body.len()
   );
-  let _ = stream.write_all(header.as_bytes()).and_then(|()| stream.write_all(body.as_bytes()));
+  // Budget the complete response, including partial writes to a slow reader.
+  let deadline = Instant::now() + HTTP_IO_TIMEOUT;
+  for mut bytes in [header.as_bytes(), body.as_bytes()] {
+    while !bytes.is_empty() {
+      let Some(timeout) = deadline.checked_duration_since(Instant::now()) else { return };
+      if timeout.is_zero() || stream.set_write_timeout(Some(timeout)).is_err() {
+        return;
+      }
+      match stream.write(bytes) {
+        Ok(0) => return,
+        Ok(written) => bytes = &bytes[written..],
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+        Err(_) => return,
+      }
+    }
+  }
 }
 
 fn serve_url(host: &str, port: u16) -> String {
@@ -552,9 +572,6 @@ fn handle_conn(
   soc: Arc<SocInfo>,
   cadence: SharedCadence,
 ) {
-  if stream.set_write_timeout(Some(Duration::from_secs(2))).is_err() {
-    return;
-  }
   let request = match read_request(&mut stream) {
     Some(p) => p,
     None => return,
@@ -759,26 +776,16 @@ fn process_demand_error(error: crate::process_demand::Error) -> (u16, String) {
   (status, serde_json::json!({"error":message}).to_string())
 }
 
-pub fn launchd(host: &str, port: u16, install: bool) -> Result<(), Box<dyn std::error::Error>> {
-  let home = std::env::var("HOME")?;
-  let plist_path = format!("{home}/Library/LaunchAgents/com.macmon.plist");
-
-  if !install {
-    let _ = std::process::Command::new("launchctl")
-      .args(["unload", &plist_path])
-      .stdout(std::process::Stdio::null())
-      .stderr(std::process::Stdio::null())
-      .status();
-    std::fs::remove_file(&plist_path)?;
-    eprintln!("macmon service uninstalled");
-    return Ok(());
-  }
-
-  let bin = std::env::current_exe()?;
-  let bin = bin.to_string_lossy();
-  let bin = escape_xml(&bin);
+fn agent_plist(bin: &str, host: &str, port: u16, interval_ms: Option<u32>) -> String {
+  let bin = escape_xml(bin);
   let host_xml = escape_xml(host);
-  let plist = format!(
+  // Both the native and installed desktop dashboards recognize exactly these six arguments.
+  let interval = interval_ms.map_or_else(String::new, |ms| {
+    format!(
+      "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>{SERVE_INTERVAL_ENV}</key>\n    <string>{ms}</string>\n  </dict>\n"
+    )
+  });
+  format!(
     r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -794,15 +801,38 @@ pub fn launchd(host: &str, port: u16, install: bool) -> Result<(), Box<dyn std::
     <string>--port</string>
     <string>{port}</string>
   </array>
-  <key>RunAtLoad</key>
+{interval}  <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
 </dict>
 </plist>
 "#
-  );
+  )
+}
 
+pub fn launchd(
+  host: &str,
+  port: u16,
+  install: bool,
+  interval_ms: Option<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+  let home = std::env::var("HOME")?;
+  let plist_path = format!("{home}/Library/LaunchAgents/com.macmon.plist");
+
+  if !install {
+    let _ = std::process::Command::new("launchctl")
+      .args(["unload", &plist_path])
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .status();
+    std::fs::remove_file(&plist_path)?;
+    eprintln!("macmon service uninstalled");
+    return Ok(());
+  }
+
+  let bin = std::env::current_exe()?;
+  let plist = agent_plist(&bin.to_string_lossy(), host, port, interval_ms);
   let agents_dir = format!("{home}/Library/LaunchAgents");
   std::fs::create_dir_all(&agents_dir)?;
 
@@ -821,6 +851,41 @@ pub fn launchd(host: &str, port: u16, install: bool) -> Result<(), Box<dyn std::
   Ok(())
 }
 
+/// Releases the slot after a response, read timeout, or failure to start a worker.
+struct ConnectionPermit(Arc<AtomicUsize>);
+
+impl ConnectionPermit {
+  fn acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+    active
+      .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MAX_CONNECTIONS).then_some(n + 1))
+      .ok()?;
+    Some(Self(Arc::clone(active)))
+  }
+}
+
+impl Drop for ConnectionPermit {
+  fn drop(&mut self) {
+    self.0.fetch_sub(1, Ordering::Relaxed);
+  }
+}
+
+fn spawn_connection(
+  stream: TcpStream,
+  shared: &SharedMetrics,
+  soc: &Arc<SocInfo>,
+  cadence: &SharedCadence,
+  active: &Arc<AtomicUsize>,
+) -> std::io::Result<Option<thread::JoinHandle<()>>> {
+  let Some(permit) = ConnectionPermit::acquire(active) else { return Ok(None) };
+  let (shared, soc, cadence) = (Arc::clone(shared), Arc::clone(soc), Arc::clone(cadence));
+  thread::Builder::new()
+    .spawn(move || {
+      let _permit = permit;
+      handle_conn(stream, shared, soc, cadence);
+    })
+    .map(Some)
+}
+
 pub fn run(
   listener: TcpListener,
   shared: SharedMetrics,
@@ -834,12 +899,20 @@ pub fn run(
   eprintln!("  GET /json    → JSON metrics");
   eprintln!("  GET /metrics → Prometheus format");
 
+  let active = Arc::new(AtomicUsize::new(0));
   for stream in listener.incoming() {
-    let Ok(stream) = stream else { continue };
-    let shared = Arc::clone(&shared);
-    let soc = Arc::clone(&soc);
-    let cadence = Arc::clone(&cadence);
-    thread::spawn(move || handle_conn(stream, shared, soc, cadence));
+    let stream = match stream {
+      Ok(stream) => stream,
+      Err(error) => {
+        eprintln!("HTTP accept error: {error}");
+        thread::sleep(Duration::from_millis(100));
+        continue;
+      }
+    };
+    if let Err(error) = spawn_connection(stream, &shared, &soc, &cadence, &active) {
+      eprintln!("HTTP worker error: {error}");
+      thread::sleep(Duration::from_millis(100));
+    }
   }
 
   Ok(())
@@ -849,6 +922,7 @@ pub fn run(
 mod tests {
   use std::io::{Read, Write};
   use std::net::{Shutdown, TcpListener, TcpStream};
+  use std::sync::atomic::{AtomicUsize, Ordering};
   use std::sync::{Arc, RwLock, mpsc};
   use std::thread;
   use std::time::{Duration, Instant};
@@ -859,8 +933,9 @@ mod tests {
   };
 
   use super::{
-    Cadence, SharedCadence, SharedMetrics, escape_label_value, escape_xml, handle_conn,
-    loopback_host, publish_sample, read_request, serve_url, to_json, to_prometheus, to_sample,
+    Cadence, ConnectionPermit, MAX_CONNECTIONS, SharedCadence, SharedMetrics, agent_plist,
+    escape_label_value, escape_xml, handle_conn, loopback_host, publish_sample, read_request,
+    serve_url, spawn_connection, to_json, to_prometheus, to_sample,
   };
 
   type ResponseWriteGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -874,6 +949,37 @@ mod tests {
         release.recv_timeout(Duration::from_secs(5)).unwrap();
       }
     });
+  }
+
+  #[test]
+  fn the_worker_limit_releases_slots_for_later_connections() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new(RwLock::new(None));
+    let soc = Arc::new(SocInfo::default());
+    let cadence = Arc::new(RwLock::new(Cadence::new(1000)));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    // Hold the slots directly so the test does not need 32 sockets, workers, or timing races.
+    let mut slots: Vec<_> =
+      (0..MAX_CONNECTIONS).map(|_| ConnectionPermit::acquire(&active).unwrap()).collect();
+    let mut excess = TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    assert!(spawn_connection(server, &shared, &soc, &cadence, &active).unwrap().is_none());
+    excess.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(excess.read(&mut [0]).unwrap(), 0);
+    assert_eq!(active.load(Ordering::Relaxed), MAX_CONNECTIONS);
+
+    drop(slots.pop().unwrap());
+    let mut client = TcpStream::connect(address).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let worker = spawn_connection(server, &shared, &soc, &cadence, &active).unwrap().unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    worker.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert_eq!(active.load(Ordering::Relaxed), MAX_CONNECTIONS - 1);
   }
 
   fn request(shared: &SharedMetrics, fragments: &[&[u8]]) -> String {
@@ -2301,6 +2407,49 @@ mod tests {
     assert_eq!(serve_url("0.0.0.0", 9090), "http://0.0.0.0:9090");
     assert_eq!(serve_url("::", 9090), "http://[::]:9090");
     assert_eq!(serve_url("::1", 9090), "http://[::1]:9090");
+  }
+
+  #[test]
+  fn the_agent_preserves_dashboard_arguments_when_saving_the_interval() {
+    let settings = |ms| agent_plist("/Users/test/macmon & Tools", "127.0.0.1", 9090, ms);
+    let normal = settings(None);
+    let configured = settings(Some(5000));
+    let (_, args) = normal.split_once("  <array>\n").unwrap();
+    let (args, _) = args.split_once("  </array>\n").unwrap();
+    assert_eq!(
+      args,
+      concat!(
+        "    <string>/Users/test/macmon &amp; Tools</string>\n",
+        "    <string>serve</string>\n",
+        "    <string>--host</string>\n",
+        "    <string>127.0.0.1</string>\n",
+        "    <string>--port</string>\n",
+        "    <string>9090</string>\n",
+      )
+    );
+    let interval_settings = concat!(
+      "  <key>EnvironmentVariables</key>\n",
+      "  <dict>\n",
+      "    <key>MACMON_SERVE_INTERVAL_MS</key>\n",
+      "    <string>5000</string>\n",
+      "  </dict>\n",
+    );
+    assert!(configured.contains(interval_settings));
+    assert_eq!(configured.replacen(interval_settings, "", 1), normal);
+  }
+
+  #[test]
+  fn public_json_rounding_does_not_reduce_dashboard_precision() {
+    let metrics = Metrics { cpu_scaled_ratio: 0.8613838, ..Default::default() };
+    let soc = SocInfo::default();
+    let public = serde_json::from_str::<serde_json::Value>(&to_json(&metrics, &soc)).unwrap();
+    let mut sample = crate::source::Frame::fixture(1, 1);
+    sample.metrics = metrics;
+    let detailed = to_sample(&sample, &soc, true, &Cadence::new(1000));
+    let detailed = serde_json::from_str::<serde_json::Value>(&detailed).unwrap();
+    assert_eq!(public["cpu_scaled_ratio"], 0.861384);
+    assert_ne!(detailed["metrics"]["cpu_scaled_ratio"], public["cpu_scaled_ratio"]);
+    assert_eq!(detailed["metrics"]["cpu_scaled_ratio"], detailed["metrics"]["cpu_usage_pct"]);
   }
 
   #[test]

@@ -27,6 +27,7 @@ mod web;
 
 use macmon::diagnostics::print_debug;
 use macmon::{Metrics, Sampler};
+use serde_json::{Number, Value};
 use tui::App;
 
 // JSON output keeps the v0.7 field names as deprecated aliases.
@@ -41,7 +42,7 @@ struct JsonMetrics<'a> {
 }
 
 #[allow(deprecated)]
-fn metrics_to_json_value(metrics: &Metrics) -> Result<serde_json::Value, serde_json::Error> {
+fn metrics_to_json_value(metrics: &Metrics) -> Result<Value, serde_json::Error> {
   serde_json::to_value(JsonMetrics {
     metrics,
     cpu_usage_pct: metrics.cpu_scaled_ratio,
@@ -49,6 +50,28 @@ fn metrics_to_json_value(metrics: &Metrics) -> Result<serde_json::Value, serde_j
     pcpu_usage: (metrics.pcpu_freq_mhz, metrics.pcpu_scaled_ratio),
     gpu_usage: (metrics.gpu_freq_mhz, metrics.gpu_scaled_ratio),
   })
+}
+
+/// The public text exports round floats but preserve integer counters and unavailable readings.
+/// Dashboard samples and shared collector frames use full precision.
+fn rounded_metrics_to_json_value(metrics: &Metrics) -> Result<Value, serde_json::Error> {
+  let mut value = metrics_to_json_value(metrics)?;
+  round_floats(&mut value);
+  Ok(value)
+}
+
+fn round_floats(value: &mut Value) {
+  match value {
+    Value::Number(n) if n.is_f64() => {
+      let rounded = n.as_f64().and_then(|x| Number::from_f64((x * 1e6).round() / 1e6));
+      if let Some(rounded) = rounded {
+        *n = rounded;
+      }
+    }
+    Value::Array(values) => values.iter_mut().for_each(round_floats),
+    Value::Object(values) => values.values_mut().for_each(round_floats),
+    _ => {}
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -276,6 +299,13 @@ fn next_tick(sampled_at: Instant, interval: Duration, now: Instant) -> Instant {
   tick
 }
 
+// LaunchAgents keep the six arguments recognized by the desktop dashboard controller.
+const SERVE_INTERVAL_ENV: &str = "MACMON_SERVE_INTERVAL_MS";
+
+fn serve_interval(explicit: Option<u32>, installed: Option<&str>) -> Option<u32> {
+  explicit.or_else(|| installed.and_then(|value| value.parse().ok())).map(|ms| ms.max(100))
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
   let args = Cli::parse();
   let explicit_interval =
@@ -299,7 +329,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         thread::sleep(scheduled - now);
         let doc = sampler.get_metrics_now()?;
 
-        let mut doc = metrics_to_json_value(&doc)?;
+        let mut doc = rounded_metrics_to_json_value(&doc)?;
         if let Some(ref soc) = soc_info_val {
           doc["soc"] = serde_json::to_value(soc)?;
         }
@@ -315,15 +345,16 @@ fn main() -> Result<(), Box<dyn Error>> {
       }
     }
     Some(Commands::Serve { host, port, install, uninstall, agent }) => {
+      let explicit = explicit_interval.then_some(args.interval);
       if *install || *agent || *uninstall {
-        serve::launchd(host, *port, *install || *agent)?;
+        serve::launchd(host, *port, *install || *agent, serve_interval(explicit, None))?;
         return Ok(());
       }
       // Bind first: an occupied HTTP port must not leave a hidden sampling owner behind.
       let listener = std::net::TcpListener::bind((host.as_str(), *port))?;
-      let client = Arc::new(source::Client::connect_server(
-        explicit_interval.then_some(args.interval.max(100)),
-      )?);
+      let installed = std::env::var(SERVE_INTERVAL_ENV).ok();
+      let client =
+        Arc::new(source::Client::connect_server(serve_interval(explicit, installed.as_deref()))?);
       let first = client
         .wait_after(None, Duration::from_secs(10))?
         .ok_or("sampling source did not become ready")?;
@@ -382,6 +413,40 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn public_json_rounds_floats_without_changing_integer_counters_or_aliases() {
+    let metrics = Metrics {
+      cpu_scaled_ratio: 0.8613838,
+      gpu_scaled_ratio: 0.000123456,
+      gpu_freq_mhz: 123,
+      network: Some(vec![macmon::NetworkMetric {
+        rx_bytes: u64::MAX,
+        rx_bytes_per_sec: Some(0.123456789),
+        ..Default::default()
+      }]),
+      ..Default::default()
+    };
+    let raw = metrics_to_json_value(&metrics).unwrap();
+    let value = rounded_metrics_to_json_value(&metrics).unwrap();
+    assert_eq!(value["cpu_scaled_ratio"], 0.861384);
+    assert_eq!(value["cpu_usage_pct"], value["cpu_scaled_ratio"]);
+    assert_eq!(value["gpu_usage"], serde_json::json!([123, 0.000123]));
+    assert_eq!(value["network"][0]["rx_bytes"].as_u64(), Some(u64::MAX));
+    assert_eq!(value["network"][0]["rx_bytes_per_sec"], 0.123457);
+    assert!(value["network"][0]["tx_bytes_per_sec"].is_null());
+    assert_ne!(raw["cpu_scaled_ratio"], value["cpu_scaled_ratio"]);
+    assert_eq!(raw["network"][0]["rx_bytes_per_sec"], 0.123456789);
+  }
+
+  #[test]
+  fn service_interval_prefers_the_cli_and_leaves_default_cadence_to_the_owner() {
+    assert_eq!(serve_interval(None, None), None);
+    assert_eq!(serve_interval(None, Some("5000")), Some(5000));
+    assert_eq!(serve_interval(Some(1000), Some("5000")), Some(1000));
+    assert_eq!(serve_interval(Some(0), None), Some(100));
+    assert_eq!(serve_interval(None, Some("unknown")), None);
+  }
 
   #[test]
   fn web_defaults_to_open_and_parses_explicit_controls() {
